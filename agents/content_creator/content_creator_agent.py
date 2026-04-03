@@ -52,20 +52,23 @@ class ContentCreatorAgent:
         self.openai_api_key = openai_api_key or os.environ.get("OPENAI_API_KEY")
         self.stability_api_key = stability_api_key or os.environ.get("STABILITY_API_KEY")
         
+        # Load brand guidelines
+        self.guidelines_manager = BrandGuidelinesManager(guidelines_path=brand_guidelines_path)
+        self.brand_guidelines = self.guidelines_manager.get_guidelines()
+
         # Initialize components
-        self.text_generator = TextGenerator(api_key=self.openai_api_key)
+        self.text_generator = TextGenerator(
+            brand_manager=self.guidelines_manager,
+            api_key=self.openai_api_key
+        )
         self.image_gen_enabled = image_generation_enabled
-        
+
         if self.image_gen_enabled:
             if not self.stability_api_key:
                 self.logger.warning("Image generation enabled but no Stability API key provided.")
                 self.image_gen_enabled = False
             else:
-                self.image_generator = ImageGenerator(api_key=self.stability_api_key, cache_dir=cache_dir)
-        
-        # Load brand guidelines
-        self.guidelines_manager = BrandGuidelinesManager(guidelines_path=brand_guidelines_path)
-        self.brand_guidelines = self.guidelines_manager.get_guidelines()
+                self.image_generator = ImageGenerator(enabled=True, output_dir=cache_dir)
         
         # Initialize platform formatter
         self.platform_formatter = PlatformFormatter(self.brand_guidelines)
@@ -126,10 +129,20 @@ class ContentCreatorAgent:
             return {"error": f"Text generation failed: {str(e)}"}
         
         # Check content moderation
-        moderation_result = self.content_moderator.check_content(text_content.get("text", ""))
-        if not moderation_result["is_appropriate"]:
-            self.logger.warning(f"Content for {platform} flagged by moderation: {moderation_result['reason']}")
-            return {"error": f"Content moderation failed: {moderation_result['reason']}"}
+        if hasattr(self.content_moderator, "check_content_details"):
+            moderation_result = self.content_moderator.check_content_details(text_content.get("text", ""))
+        else:
+            moderation_result = self.content_moderator.check_content(text_content.get("text", ""))
+        if isinstance(moderation_result, dict):
+            is_appropriate = moderation_result.get("is_appropriate", True)
+            reason = moderation_result.get("reason", "moderation failed")
+        else:
+            is_appropriate = bool(moderation_result)
+            reason = "moderation failed"
+
+        if not is_appropriate:
+            self.logger.warning(f"Content for {platform} flagged by moderation: {reason}")
+            return {"error": f"Content moderation failed: {reason}"}
         
         # Format content for platform
         formatted_content = self.platform_formatter.format_for_platform(

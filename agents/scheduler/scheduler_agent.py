@@ -338,6 +338,10 @@ class SchedulerAgent:
             
             # Execute the post
             result = self._execute_post(post)
+
+            # Keep structured failure details for easier troubleshooting.
+            if not result.get("success"):
+                post["last_error"] = result.get("error", "unknown error")
             
             # Update the post record
             post.update({
@@ -349,6 +353,7 @@ class SchedulerAgent:
             # Handle retry if needed
             if not result.get("success") and self.auto_retry and post["retry_count"] < self.max_retries:
                 retry_delay = min(5 * 2 ** post["retry_count"], 60)  # Exponential backoff
+                next_retry_time = datetime.now() + timedelta(minutes=retry_delay)
                 
                 self.logger.info(
                     "Post %s failed, scheduling retry in %d minutes",
@@ -358,7 +363,9 @@ class SchedulerAgent:
                 # Update for retry
                 post["retry_count"] += 1
                 post["status"] = "scheduled_retry"
-                post["scheduled_time"] = (datetime.now() + timedelta(minutes=retry_delay)).isoformat()
+                post["retry_delay_minutes"] = retry_delay
+                post["scheduled_time"] = next_retry_time.isoformat()
+                post["next_retry_at"] = next_retry_time.isoformat()
                 
                 # Add back to queue with new priority
                 priority = datetime.fromisoformat(post["scheduled_time"]).timestamp()

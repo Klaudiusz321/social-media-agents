@@ -7,12 +7,13 @@ for different content types and platforms.
 
 import logging
 import os
-import json
-import openai
-from typing import Dict, List, Any, Optional, Union
 import time
+from typing import Dict, Any, Optional, Union
 
-from .brand_guidelines import BrandGuidelinesManager
+from openai import OpenAI
+from openai import APIError, APITimeoutError, RateLimitError
+
+from .brand_guidelines_manager import BrandGuidelinesManager
 
 # Configure logging
 logging.basicConfig(
@@ -28,11 +29,12 @@ class TextGenerator:
     """
     
     def __init__(
-        self, 
-        brand_manager: BrandGuidelinesManager,
-        model: str = "gpt-4",
+        self,
+        brand_manager: Optional[BrandGuidelinesManager] = None,
+        model: str = "gpt-4o-mini",
         temperature: float = 0.7,
-        max_retries: int = 3
+        max_retries: int = 3,
+        api_key: Optional[str] = None
     ):
         """
         Initialize the TextGenerator.
@@ -43,24 +45,26 @@ class TextGenerator:
             temperature: Creativity parameter (0.0-1.0)
             max_retries: Maximum number of API call retries
         """
-        self.brand_manager = brand_manager
+        self.brand_manager = brand_manager or BrandGuidelinesManager()
         self.model = model
         self.temperature = temperature
         self.max_retries = max_retries
-        
-        # Load API key from environment variable
-        openai.api_key = os.environ.get("OPENAI_API_KEY")
-        if not openai.api_key:
+
+        self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        self.client: Optional[OpenAI] = OpenAI(api_key=self.api_key) if self.api_key else None
+        if not self.client:
             logger.warning("OpenAI API key not found. Text generation will fail.")
         
         logger.info("TextGenerator initialized with model: %s", model)
     
     def generate_text(
-        self, 
-        prompt: str,
+        self,
+        prompt: Optional[str] = None,
         max_length: int = 1000,
-        temperature: Optional[float] = None
-    ) -> str:
+        temperature: Optional[float] = None,
+        context: Optional[Dict[str, Any]] = None,
+        platform: Optional[str] = None
+    ) -> Union[str, Dict[str, Any]]:
         """
         Generate text content using the OpenAI API.
         
@@ -72,20 +76,26 @@ class TextGenerator:
         Returns:
             Generated text content
         """
-        if not openai.api_key:
+        if not self.client:
             raise ValueError("OpenAI API key not configured")
-        
+
+        if context is not None and prompt is None:
+            prompt = self._build_prompt_from_context(context=context, platform=platform)
+
+        if not prompt:
+            raise ValueError("Prompt is required")
+
         # Use instance temperature if not overridden
         temp = temperature if temperature is not None else self.temperature
-        
+
         # Track retries
         retries = 0
         while retries <= self.max_retries:
             try:
                 logger.info("Generating text with prompt: %s", prompt[:100] + "..." if len(prompt) > 100 else prompt)
-                
+
                 # Call the OpenAI API
-                response = openai.ChatCompletion.create(
+                response = self.client.chat.completions.create(
                     model=self.model,
                     messages=[
                         {"role": "system", "content": self._get_system_message()},
@@ -93,33 +103,60 @@ class TextGenerator:
                     ],
                     max_tokens=max_length,
                     temperature=temp,
-                    n=1,
-                    stop=None
+                    n=1
                 )
-                
+
                 # Extract the generated text
-                generated_text = response.choices[0].message.content.strip()
-                
+                generated_text = (response.choices[0].message.content or "").strip()
+
                 logger.info("Successfully generated text (%d characters)", len(generated_text))
+                if context is not None:
+                    key = "caption" if (platform or "").lower() == "instagram" else "text"
+                    return {key: generated_text, "platform": (platform or "").lower()}
                 return generated_text
-                
-            except openai.error.RateLimitError:
+
+            except RateLimitError:
                 retries += 1
                 wait_time = 2 ** retries  # Exponential backoff
                 logger.warning("Rate limit hit. Retrying in %d seconds...", wait_time)
                 time.sleep(wait_time)
-                
-            except openai.error.APIError as e:
+
+            except (APIError, APITimeoutError) as e:
                 retries += 1
                 wait_time = 2 ** retries
                 logger.warning("API error: %s. Retrying in %d seconds...", str(e), wait_time)
                 time.sleep(wait_time)
-                
+
             except Exception as e:
                 logger.error("Error generating text: %s", str(e))
                 raise
-        
+
         raise Exception(f"Failed to generate text after {self.max_retries} retries")
+
+    def _build_prompt_from_context(self, context: Dict[str, Any], platform: Optional[str]) -> str:
+        """Build a plain-text prompt from structured context used by the newer agent."""
+        trend = context.get("trend", {})
+        trend_title = trend.get("title", "")
+        trend_summary = trend.get("summary", trend.get("description", ""))
+        hashtags = trend.get("hashtags", [])
+        product_info = context.get("product_info", {})
+        platform_guidelines = context.get("platform_guidelines", {})
+
+        prompt_parts = [
+            f"Create a {platform or context.get('platform', 'social media')} post.",
+            f"Trend title: {trend_title}",
+            f"Trend details: {trend_summary}",
+        ]
+
+        if hashtags:
+            prompt_parts.append(f"Suggested hashtags: {', '.join(hashtags)}")
+        if platform_guidelines:
+            prompt_parts.append(f"Platform guidelines: {platform_guidelines}")
+        if product_info:
+            prompt_parts.append(f"Product info: {product_info}")
+
+        prompt_parts.append("Keep content factual, engaging, and aligned with brand guidelines.")
+        return "\n".join(prompt_parts)
     
     def _get_system_message(self) -> str:
         """
@@ -152,6 +189,28 @@ class TextGenerator:
         
         return system_message
     
+    def generate_image_prompt(
+        self,
+        trend: Dict[str, Any],
+        platform: str,
+        brand_guidelines: Optional[Dict[str, Any]] = None
+    ) -> str:
+        """Generate a concise image prompt for image generation models."""
+        title = trend.get("title", "Astronomy trend")
+        summary = trend.get("summary", trend.get("description", ""))
+        visual_style = ""
+        if brand_guidelines:
+            visual_style = str(brand_guidelines.get("visual_style", ""))
+        if not visual_style and self.brand_manager:
+            visual_style = str(self.brand_manager.get_visual_style())
+
+        return (
+            f"Create a high quality {platform} visual about: {title}. "
+            f"Context: {summary}. "
+            f"Visual direction: {visual_style}. "
+            "Style should be clean, educational, and realistic."
+        )
+
     def moderate_content(self, content: str) -> bool:
         """
         Use OpenAI's moderation endpoint to check content.
@@ -164,21 +223,24 @@ class TextGenerator:
         """
         try:
             logger.info("Checking content moderation")
-            response = openai.Moderation.create(input=content)
-            
+            if not self.client:
+                return True
+
+            response = self.client.moderations.create(input=content)
+
             # Check if the content was flagged
             result = response.results[0]
             if result.flagged:
                 # Log which categories were flagged
                 flagged_categories = [
-                    category for category, flagged in result.categories.items() 
+                    category for category, flagged in result.categories.model_dump().items()
                     if flagged
                 ]
                 logger.warning("Content flagged for: %s", ", ".join(flagged_categories))
                 return False
-            
+
             return True
-            
+
         except Exception as e:
             logger.error("Error checking content moderation: %s", str(e))
             # Default to True if moderation check fails

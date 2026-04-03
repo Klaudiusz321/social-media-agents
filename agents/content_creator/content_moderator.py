@@ -8,8 +8,9 @@ meets platform guidelines and brand standards.
 import logging
 import re
 import os
-import openai
 from typing import Dict, List, Any, Optional, Union
+
+from openai import OpenAI
 
 # Configure logging
 logging.basicConfig(
@@ -46,8 +47,9 @@ class ContentModerator:
         ]
         
         # Load OpenAI API key for moderation
-        openai.api_key = os.environ.get("OPENAI_API_KEY")
-        if not openai.api_key:
+        self.api_key = os.environ.get("OPENAI_API_KEY")
+        self.client = OpenAI(api_key=self.api_key) if self.api_key else None
+        if not self.client:
             logger.warning("OpenAI API key not found. Using only basic content moderation.")
         
         logger.info("ContentModerator initialized with %d filter words", len(self.filter_words))
@@ -70,7 +72,7 @@ class ContentModerator:
             return False
         
         # Then run OpenAI Moderation API check if key is available
-        if openai.api_key:
+        if self.client:
             try:
                 moderation_result = self._openai_moderation_check(content)
                 if not moderation_result["appropriate"]:
@@ -83,6 +85,41 @@ class ContentModerator:
                 return custom_filter_result["appropriate"]
         
         return True
+
+    def check_content_details(self, content: str) -> Dict[str, Any]:
+        """Return detailed moderation result for newer calling code."""
+        custom_filter_result = self._custom_filter_check(content)
+        if not custom_filter_result["appropriate"]:
+            matched = custom_filter_result.get("matched_terms", [])
+            reason = ", ".join(matched) if matched else "custom filter match"
+            return {
+                "is_appropriate": False,
+                "reason": reason,
+                "matched_terms": matched,
+                "flagged_categories": []
+            }
+
+        if self.client:
+            try:
+                moderation_result = self._openai_moderation_check(content)
+                if not moderation_result["appropriate"]:
+                    categories = moderation_result.get("flagged_categories", [])
+                    reason = ", ".join(categories) if categories else "openai moderation flag"
+                    return {
+                        "is_appropriate": False,
+                        "reason": reason,
+                        "matched_terms": [],
+                        "flagged_categories": categories
+                    }
+            except Exception as e:
+                logger.error("Error in detailed moderation check: %s", str(e))
+
+        return {
+            "is_appropriate": True,
+            "reason": "passed",
+            "matched_terms": [],
+            "flagged_categories": []
+        }
     
     def _custom_filter_check(self, content: str) -> Dict[str, Any]:
         """
@@ -132,7 +169,14 @@ class ContentModerator:
             Dictionary with check results
         """
         try:
-            response = openai.Moderation.create(input=content)
+            if not self.client:
+                return {
+                    "appropriate": True,
+                    "flagged_categories": [],
+                    "scores": {}
+                }
+
+            response = self.client.moderations.create(input=content)
             result = response.results[0]
             
             # Check if content is flagged
@@ -141,14 +185,14 @@ class ContentModerator:
             # Extract flagged categories if any
             flagged_categories = []
             if result.flagged:
-                for category, flagged in result.categories.items():
+                for category, flagged in result.categories.model_dump().items():
                     if flagged:
                         flagged_categories.append(category)
             
             return {
                 "appropriate": is_appropriate,
                 "flagged_categories": flagged_categories,
-                "scores": result.category_scores
+                "scores": result.category_scores.model_dump()
             }
             
         except Exception as e:
